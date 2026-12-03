@@ -27,24 +27,13 @@ jobs:
           set +e
           R=/mnt/root
           {
-            echo "### fecha: $(date -u)"; echo "### imagen"; ls -l base.img; sudo fdisk -l base.img | tail -8
-            echo "### os-release"; cat $R/etc/os-release
-            echo "### boot/firmware"; ls -la $R/boot/firmware
-            for f in cmdline.txt config.txt user-data network-config meta-data; do echo "### boot/firmware/$f"; sudo cat $R/boot/firmware/$f 2>&1 | head -80; done
-            echo "### usuarios (passwd con UID>=1000)"; awk -F: '$3>=1000' $R/etc/passwd
-            echo "### paquetes"; sudo chroot $R dpkg -l 2>/dev/null | awk '/^ii/{print $2" "$3}' | grep -E "cloud-init|netplan|network-manager|userconf|raspberrypi-sys-mods|labwc|chromium|openssh|iw |rfkill|wpasupplicant|raspi-config|keyboard-configuration|console-setup" || true
-            echo "### unidades systemd de primer arranque"; sudo grep -rlE "firstboot|userconf|first-boot|cancel-rename|rename-user" $R/etc/systemd $R/usr/lib/systemd $R/lib/systemd 2>/dev/null | head -40
-            echo "### raspberrypi-sys-mods"; ls -la $R/usr/lib/raspberrypi-sys-mods 2>&1
-            echo "### userconf-pi"; ls -la $R/usr/lib/userconf-pi 2>&1; ls $R/usr/share/userconf-pi 2>&1
-            echo "### getty@tty1 overrides"; ls -la $R/etc/systemd/system/getty@tty1.service.d 2>&1; sudo cat $R/etc/systemd/system/getty@tty1.service.d/* 2>&1 | head -40
-            echo "### servicios habilitados (multi-user.target.wants)"; ls $R/etc/systemd/system/multi-user.target.wants
-            echo "### cloud-init"; ls -la $R/etc/cloud $R/etc/cloud/cloud.cfg.d 2>&1; sudo cat $R/etc/cloud/cloud.cfg.d/* 2>&1 | head -120
-            echo "### ssh"; ls -la $R/etc/ssh 2>&1 | head; ls $R/etc/systemd/system/sshd.service.wants $R/etc/systemd/system/ssh.service.wants 2>&1; sudo cat $R/etc/systemd/system/multi-user.target.wants/ssh.service 2>&1 | head -3
-            echo "### machine-id"; sudo cat $R/etc/machine-id 2>&1 | head -2; echo "### hostname"; cat $R/etc/hostname
-            echo "### teclado y zona"; cat $R/etc/default/keyboard 2>&1; cat $R/etc/timezone 2>&1; cat $R/etc/default/locale 2>&1
-            echo "### init_resize"; grep -o "init=[^ ]*" $R/boot/firmware/cmdline.txt || true; ls $R/usr/lib/raspberrypi-sys-mods/ 2>&1 | head -20
-            echo "### NetworkManager conf"; ls $R/etc/NetworkManager $R/etc/NetworkManager/conf.d 2>&1; ls /mnt/root/etc/netplan 2>&1
-          } > informe.txt 2>&1
+            for f in usr/lib/systemd/system/userconfig.service usr/lib/userconf-pi/userconf usr/lib/userconf-pi/userconf-service usr/lib/systemd/system/rpi-resize.service usr/lib/systemd/system/regenerate_ssh_host_keys.service usr/lib/raspberrypi-sys-mods/sshswitch usr/lib/raspberrypi-sys-mods/imager_custom etc/cloud/cloud.cfg.d/99_raspberry-pi.cfg etc/cloud/cloud.cfg; do echo "##################### $f"; sudo cat $R/$f 2>&1; done
+            echo "##################### servicios habilitados varios"; ls $R/etc/systemd/system/*.wants 2>&1 | head -80
+            echo "##################### paquetes (dpkg sin chroot)"; dpkg --admindir=$R/var/lib/dpkg -l 2>&1 | awk '/^ii/{print $2" "$3}' | grep -E "cloud-init|netplan|network-manager|userconf|raspberrypi-sys-mods|labwc|chromium|openssh|^iw |rfkill|wpasupplicant|raspi-config|keyboard-configuration|console-setup|avahi|sudo " 
+            echo "##################### sudoers.d"; ls -la $R/etc/sudoers.d; sudo cat $R/etc/sudoers.d/* 2>&1 | head -20
+            echo "##################### shadow del usuario pi (solo el campo de clave)"; sudo awk -F: '$1=="pi"{print $1": "substr($2,1,3)"..."}' $R/etc/shadow
+            echo "##################### espacio"; df -h $R | tail -1
+                    } > informe.txt 2>&1
           wc -l informe.txt
           exit 0
       - name: Guardar informe en la rama informes
