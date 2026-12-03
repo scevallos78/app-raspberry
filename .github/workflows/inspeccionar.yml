@@ -24,6 +24,7 @@ jobs:
           sudo mount "${LOOP}p1" /mnt/root/boot/firmware
       - name: Informe
         run: |
+          set +e
           R=/mnt/root
           {
             echo "### fecha: $(date -u)"; echo "### imagen"; ls -l base.img; sudo fdisk -l base.img | tail -8
@@ -45,6 +46,7 @@ jobs:
             echo "### NetworkManager conf"; ls $R/etc/NetworkManager $R/etc/NetworkManager/conf.d 2>&1; ls /mnt/root/etc/netplan 2>&1
           } > informe.txt 2>&1
           wc -l informe.txt
+          exit 0
       - name: Guardar informe en la rama informes
         run: |
           git config user.name "github-actions"; git config user.email "actions@users.noreply.github.com"
