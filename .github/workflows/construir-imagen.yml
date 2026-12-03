@@ -139,9 +139,17 @@ jobs:
           sudo rm -f $R/etc/resolv.conf
           if [ -e $R/etc/resolv.conf.imagen ] || [ -L $R/etc/resolv.conf.imagen ]; then sudo mv $R/etc/resolv.conf.imagen $R/etc/resolv.conf; fi
           sync
-          for d in dev proc sys; do sudo umount -R $R/$d; done
-          sudo umount $R/boot/firmware; sudo umount $R
-          sudo e2fsck -fy "${LOOP}p2" || [ $? -le 1 ]
+          # Cerrar todo lo que haya quedado abierto dentro de la imagen y desmontar
+          sudo fuser -vkm $R || true
+          sleep 2
+          sudo umount -R $R || sudo umount -R -l $R
+          sleep 2
+          echo "--- montajes que siguen usando el loop:"; (findmnt -rn -o TARGET,SOURCE | grep -E "$LOOP|rootfs" || echo "ninguno")
+          echo "--- procesos que usan el loop:"; (sudo fuser -v "${LOOP}p2" "${LOOP}p1" 2>&1 || echo "ninguno")
+          for i in 1 2 3 4 5; do
+            if sudo e2fsck -fy "${LOOP}p2"; then break; elif [ $? -le 1 ]; then break; fi
+            echo "e2fsck: la partición sigue en uso, reintento $i"; sleep 5
+          done
           sudo zerofree -v "${LOOP}p2"
           sudo losetup -d "$LOOP"
           ETIQUETA="kiosco-${VERSION}-r${GITHUB_RUN_NUMBER}"
