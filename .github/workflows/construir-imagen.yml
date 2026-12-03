@@ -1,0 +1,194 @@
+name: Construir imagen del kiosco
+# Toma la imagen OFICIAL de Raspberry Pi OS Lite (64 bits), le corre el instalador del kiosco (modo --imagen,
+# descargado de app2.cartelera.digital y verificado con su huella sha256), la limpia, la comprime y la publica
+# como Release de este repositorio. No guarda ni usa ninguna clave: la firma de actualizaciones es un paso aparte.
+on:
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: "Publicar como Release (si no, queda como archivo de la ejecución por 3 días)"
+        type: boolean
+        default: false
+      version_esperada:
+        description: "Versión del kiosco que debe traer el instalador (vacío = la que sea)"
+        type: string
+        default: ""
+      teclado:
+        description: "Teclado para escribir la clave del Wi-Fi (latam, es, us…)"
+        type: string
+        default: "latam"
+permissions:
+  contents: write
+env:
+  URL_BASE: https://app2.cartelera.digital/raspberry
+  ZONA: America/Guayaquil
+jobs:
+  construir:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Herramientas y carpeta de trabajo
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static binfmt-support xz-utils parted e2fsprogs zerofree curl
+          sudo mkdir -p /mnt/trabajo /mnt/rootfs
+          sudo chown "$USER" /mnt/trabajo
+          df -h /mnt | tail -1
+          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64 && echo "qemu aarch64: listo" || { echo "qemu aarch64 no está registrado"; exit 1; }
+
+      - name: Descargar y verificar la imagen oficial
+        working-directory: /mnt/trabajo
+        run: |
+          set -euo pipefail
+          FINAL=$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://downloads.raspberrypi.com/raspios_lite_arm64_latest)
+          echo "Imagen oficial: $FINAL"
+          curl -fsSL -o base.img.xz "$FINAL"
+          ESPERADA=$(curl -fsSL "$FINAL.sha256" | awk '{print $1}')
+          REAL=$(sha256sum base.img.xz | awk '{print $1}')
+          echo "sha256 oficial: $ESPERADA"; echo "sha256 bajada:  $REAL"
+          [ "$ESPERADA" = "$REAL" ] || { echo "La huella no coincide: no se usa esta imagen"; exit 1; }
+          echo "BASE_URL=$FINAL" >> "$GITHUB_ENV"; echo "BASE_SHA=$REAL" >> "$GITHUB_ENV"
+          xz -d base.img.xz
+          mv base.img kiosco.img
+          ls -l kiosco.img
+
+      - name: Descargar y verificar el instalador
+        working-directory: /mnt/trabajo
+        run: |
+          set -euo pipefail
+          curl -fsSL -H 'Cache-Control: no-cache' -o instalar.sh "$URL_BASE/instalar-cartelera-rpi.sh"
+          ESPERADA=$(curl -fsSL -H 'Cache-Control: no-cache' "$URL_BASE/instalar-cartelera-rpi.sh.sha256" | awk '{print $1}')
+          REAL=$(sha256sum instalar.sh | awk '{print $1}')
+          [ "$ESPERADA" = "$REAL" ] || { echo "La huella del instalador no coincide"; exit 1; }
+          bash -n instalar.sh
+          grep -q -- '--imagen' instalar.sh || { echo "Este instalador no tiene modo --imagen"; exit 1; }
+          echo "INSTALADOR_SHA=$REAL" >> "$GITHUB_ENV"
+          echo "Instalador verificado: $REAL"
+
+      - name: Agrandar la imagen y montarla
+        working-directory: /mnt/trabajo
+        run: |
+          set -euo pipefail
+          truncate -s +2G kiosco.img
+          sudo parted -s kiosco.img resizepart 2 100%
+          LOOP=$(sudo losetup --find --show --partscan kiosco.img)
+          echo "LOOP=$LOOP" >> "$GITHUB_ENV"
+          sudo e2fsck -fy "${LOOP}p2" || [ $? -le 1 ]
+          sudo resize2fs "${LOOP}p2"
+          sudo mount "${LOOP}p2" /mnt/rootfs
+          sudo mount "${LOOP}p1" /mnt/rootfs/boot/firmware
+          sudo cp /mnt/rootfs/etc/machine-id /mnt/trabajo/machine-id.antes
+          sudo cp /mnt/rootfs/boot/firmware/cmdline.txt /mnt/trabajo/cmdline.antes
+          df -h /mnt/rootfs | tail -1
+
+      - name: Instalar el kiosco dentro de la imagen
+        run: |
+          set -euo pipefail
+          R=/mnt/rootfs
+          sudo cp /usr/bin/qemu-aarch64-static $R/usr/bin/
+          for d in dev proc sys; do sudo mount --rbind /$d $R/$d; done
+          sudo mount --make-rslave $R/dev; sudo mount --make-rslave $R/sys
+          # DNS temporal (en la imagen /etc/resolv.conf apunta a un archivo que solo existe con el equipo encendido)
+          if [ -L $R/etc/resolv.conf ] || [ -e $R/etc/resolv.conf ]; then sudo mv $R/etc/resolv.conf $R/etc/resolv.conf.imagen; fi
+          sudo cp /etc/resolv.conf $R/etc/resolv.conf
+          # Que ningún paquete arranque servicios dentro del chroot
+          printf '#!/bin/sh\nexit 101\n' | sudo tee $R/usr/sbin/policy-rc.d >/dev/null; sudo chmod +x $R/usr/sbin/policy-rc.d
+          sudo cp /mnt/trabajo/instalar.sh $R/tmp/instalar.sh
+          sudo chroot $R /usr/bin/env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 \
+            bash /tmp/instalar.sh --imagen --nombre cartelera --teclado "${{ inputs.teclado }}" --zona-horaria "$ZONA"
+
+      - name: Revisar el resultado
+        run: |
+          set -uo pipefail
+          R=/mnt/rootfs; MAL=0; INF=/mnt/trabajo/informe.md
+          ok(){ echo "✅ $1" | tee -a $INF; }; no(){ echo "❌ $1" | tee -a $INF; MAL=1; }
+          : > $INF
+          VERSION=$(sed -n 's/^VERSION="\(.*\)"/\1/p' $R/opt/cartelera/bin/cartelera-kiosco | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "## Imagen del kiosco $VERSION" | tee -a $INF
+          [ -z "${{ inputs.version_esperada }}" ] || [ "$VERSION" = "${{ inputs.version_esperada }}" ] && ok "versión $VERSION" || no "se esperaba ${{ inputs.version_esperada }} y trae $VERSION"
+          sudo grep -q '^kiosco:' $R/etc/passwd && ok "existe el usuario kiosco" || no "falta el usuario kiosco"
+          sudo awk -F: '$1=="kiosco"{exit !($2 ~ /^[!*]/)}' $R/etc/shadow && ok "kiosco sin contraseña (cuenta bloqueada)" || no "kiosco tiene contraseña"
+          sudo awk -F: '$1=="pi"{exit !($2 ~ /^[!*]/ || $2=="")}' $R/etc/shadow && ok "usuario pi bloqueado" || no "usuario pi con contraseña"
+          [ "$(sudo readlink $R/etc/systemd/system/userconfig.service)" = "/dev/null" ] && ok "asistente de primer arranque apagado" || no "el asistente de primer arranque sigue activo"
+          [ "$(sudo readlink $R/etc/systemd/system/default.target)" = "/lib/systemd/system/multi-user.target" ] && ok "arranca en modo texto (sin escritorio)" || no "default.target mal"
+          [ -e $R/etc/systemd/system/multi-user.target.wants/cartelera-agente.service ] && ok "agente habilitado" || no "agente sin habilitar"
+          [ -e $R/etc/systemd/system/timers.target.wants/cartelera-reinicio.timer ] && ok "reinicio diario habilitado" || no "reinicio diario sin habilitar"
+          [ -f $R/etc/systemd/system/getty@tty1.service.d/cartelera-autologin.conf ] && ok "entrada automática en la consola 1" || no "falta la entrada automática"
+          [ -z "$(sudo find $R/etc/systemd/system -path '*.wants/ssh*' 2>/dev/null)" ] && ok "SSH apagado" || no "SSH encendido"
+          sudo grep -q 'XKB_DEFAULT_LAYOUT=${{ inputs.teclado }}' $R/home/kiosco/.config/labwc/environment && ok "teclado ${{ inputs.teclado }}" || no "teclado sin configurar"
+          [ "$(sudo cat $R/etc/timezone)" = "$ZONA" ] && ok "zona horaria $ZONA" || no "zona horaria mal"
+          sudo cmp -s /mnt/trabajo/machine-id.antes $R/etc/machine-id && ok "machine-id intacto (cada tarjeta tendrá el suyo)" || no "el machine-id cambió"
+          sudo cmp -s /mnt/trabajo/cmdline.antes $R/boot/firmware/cmdline.txt && ok "cmdline.txt intacto (se agranda sola en el primer arranque)" || no "cmdline.txt cambió"
+          [ ! -e $R/home/kiosco/.config/chromium ] && [ -z "$(sudo ls -A $R/var/lib/cartelera 2>/dev/null | grep -v '^chromium$')" ] && ok "sin estado de vinculación ni perfil de navegador" || no "quedó estado en /var/lib/cartelera o un perfil de Chromium"
+          sudo ls $R/etc/ssh/ssh_host_* >/dev/null 2>&1 && echo "ℹ️ hay llaves SSH de la imagen base (se regeneran en el primer arranque)" | tee -a $INF
+          sudo chroot $R /usr/bin/python3 -I -c "import ast,sys; ast.parse(open('/opt/cartelera/agente.py').read()); print('agente.py compila')" | tee -a $INF
+          sudo chroot $R /opt/cartelera/bin/cartelera-kiosco ayuda >/dev/null && ok "cartelera-kiosco corre en arm64" || no "cartelera-kiosco no corre"
+          sudo chroot $R bash -c 'command -v chromium labwc wlr-randr nmcli >/dev/null' && ok "chromium, labwc, wlr-randr y nmcli instalados" || no "falta algún programa"
+          cat $INF >> "$GITHUB_STEP_SUMMARY"
+          exit $MAL
+
+      - name: Limpiar y cerrar la imagen
+        if: success()
+        working-directory: /mnt/trabajo
+        run: |
+          set -euo pipefail
+          R=/mnt/rootfs
+          sudo chroot $R bash -c 'apt-get clean; rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.bash_history; find /var/log -type f -exec truncate -s 0 {} +; rm -rf /var/log/journal/* 2>/dev/null || true'
+          sudo rm -f $R/usr/sbin/policy-rc.d $R/usr/bin/qemu-aarch64-static
+          sudo rm -f $R/etc/resolv.conf
+          if [ -e $R/etc/resolv.conf.imagen ] || [ -L $R/etc/resolv.conf.imagen ]; then sudo mv $R/etc/resolv.conf.imagen $R/etc/resolv.conf; fi
+          sync
+          for d in dev proc sys; do sudo umount -R $R/$d; done
+          sudo umount $R/boot/firmware; sudo umount $R
+          sudo e2fsck -fy "${LOOP}p2" || [ $? -le 1 ]
+          sudo zerofree -v "${LOOP}p2"
+          sudo losetup -d "$LOOP"
+          ETIQUETA="kiosco-${VERSION}-r${GITHUB_RUN_NUMBER}"
+          ARCH="cartelera-kiosco-${VERSION}-rpios-trixie-arm64.img.xz"
+          xz -T0 -6 -k kiosco.img
+          mv kiosco.img.xz "$ARCH"
+          RAW_SHA=$(sha256sum kiosco.img | awk '{print $1}')
+          sha256sum "$ARCH" > "$ARCH.sha256"
+          ls -l "$ARCH"
+          TAM=$(stat -c %s "$ARCH")
+          [ "$TAM" -lt 2000000000 ] || { echo "La imagen comprimida pasa de 2 GB: no cabe como archivo de Release"; exit 1; }
+          {
+            echo "ARCH=$ARCH"; echo "ETIQUETA=$ETIQUETA"; echo "RAW_SHA=$RAW_SHA"
+          } >> "$GITHUB_ENV"
+          {
+            echo "Imagen del kiosco de Cartelera Digital **v${VERSION}** sobre Raspberry Pi OS Lite (Trixie, 64 bits)."
+            echo
+            echo "- Grábala con Raspberry Pi Imager: *Elegir sistema operativo → Usar personalizado*."
+            echo "- Al encender: pide Wi-Fi solo si no hay cable, y luego muestra el código de 6 letras para vincular."
+            echo "- Sin SSH y sin contraseñas por defecto. Teclado de la pantalla de Wi-Fi: ${{ inputs.teclado }}; zona horaria: ${ZONA}."
+            echo
+            echo "Base oficial: ${BASE_URL}"
+            echo "sha256 de la base: \`${BASE_SHA}\`"
+            echo "sha256 del instalador usado: \`${INSTALADOR_SHA}\`"
+            echo "sha256 de la imagen sin comprimir: \`${RAW_SHA}\`"
+          } > notas.md
+          cat "$ARCH.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar como archivo de la ejecución
+        if: success() && inputs.publicar == false
+        uses: actions/upload-artifact@v4
+        with:
+          name: imagen-${{ env.VERSION }}
+          path: |
+            /mnt/trabajo/${{ env.ARCH }}
+            /mnt/trabajo/${{ env.ARCH }}.sha256
+          retention-days: 3
+          compression-level: 0
+
+      - name: Publicar el Release
+        if: success() && inputs.publicar == true
+        working-directory: /mnt/trabajo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$ETIQUETA" "$ARCH" "$ARCH.sha256" --repo "$GITHUB_REPOSITORY" \
+            --title "Kiosco $VERSION (imagen)" --notes-file notas.md --prerelease
+          gh release view "$ETIQUETA" --repo "$GITHUB_REPOSITORY" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
