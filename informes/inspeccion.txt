@@ -1,0 +1,721 @@
+##################### usr/lib/systemd/system/userconfig.service
+[Unit]
+Description=User configuration dialog
+After=systemd-user-sessions.service cloud-config.service
+Before=lightdm.service
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/userconf-pi/userconf-service
+StandardInput=tty
+Restart=on-failure
+TTYPath=/dev/tty8
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+[Install]
+WantedBy=multi-user.target
+##################### usr/lib/userconf-pi/userconf
+#!/bin/sh
+
+rename_user () {
+    usermod -l "$NEWNAME" "$FIRSTUSER"
+    usermod -m -d "/home/$NEWNAME" "$NEWNAME"
+    groupmod -n "$NEWNAME" "$FIRSTGROUP"
+    for file in /etc/subuid /etc/subgid; do
+        sed -i "s/^$FIRSTUSER:/$NEWNAME:/" "$file"
+    done
+    if [ -f /etc/sudoers.d/010_pi-nopasswd ]; then
+        sed -i "s/^$FIRSTUSER /$NEWNAME /" /etc/sudoers.d/010_pi-nopasswd
+    fi
+}
+
+if [ $# -eq 3 ]; then
+    FIRSTUSER="$1"
+    FIRSTGROUP="$1"
+    shift
+else
+    FIRSTUSER="$(getent passwd 1000 | cut -d: -f1)"
+    FIRSTGROUP="$(getent group 1000 | cut -d: -f1)"
+fi
+
+NEWNAME=$1
+NEWPASS=$2
+
+if [ "$FIRSTUSER" != "$NEWNAME" ]; then
+    rename_user
+fi
+usermod -s /bin/bash "$NEWNAME"
+
+if [ -n "$NEWPASS" ]; then
+    echo "$NEWNAME:$NEWPASS" | chpasswd -e
+fi
+
+if [ -x /usr/bin/raspi-config ] && raspi-config nonint is_pi; then
+    HASH=$(grep Serial /proc/cpuinfo | sha256sum | cut -f1 -d' ')
+    for file in /etc/chromium/master_preferences /usr/share/firefox/distribution/distribution.ini; do
+        if [ ! -f "$file" ]; then
+            continue
+        fi
+        sed -i "s/UNIDENTIFIED/$HASH/g" "$file"
+    done
+fi
+
+/usr/bin/cancel-rename "$NEWNAME"
+##################### usr/lib/userconf-pi/userconf-service
+#!/bin/sh -e
+
+if ! FWLOC=$(/usr/lib/raspberrypi-sys-mods/get_fw_loc 2> /dev/null); then
+    FWLOC=/boot
+fi
+
+validate_user() {
+    RET=0
+    MSG="Entered username is invalid:"
+    if [ -z "$NEW_USER" ] || [ ${#NEW_USER} -gt 32 ]; then
+        MSG="$MSG\nLength be between 1 and 32 characters."
+        RET=1
+    fi
+    if ! echo "$NEW_USER" | grep -q '^[a-z]\{1\}[a-z0-9\-]*$'; then
+        MSG="$MSG\nMust only contain lower-case letters, digits and hyphens, and must start with a letter."
+        RET=1
+    fi
+    if [ "$NEW_USER" = "root" ] ; then
+        MSG="$MSG\nCannot be root."
+        RET=1
+    fi
+    if [ "$RET" -ne 0 ]; then
+        echo "$MSG"
+    fi
+    return "$RET"
+}
+
+validate_password() {
+    if [ -z "$NEW_PASS" ]; then
+        echo "Password cannot be empty."
+        return 1
+    fi
+}
+
+if [ "$(raspi-config nonint get_boot_cli)" -eq 0 ]; then
+    INTERACTIVE=True
+else
+    INTERACTIVE=False
+fi
+
+for BOOT_CONF_FILE in "$FWLOC/userconf" "$FWLOC/userconf.txt"; do
+    if [ ! -f "$BOOT_CONF_FILE" ]; then
+        continue
+    fi
+    LINE="$(head -n1 "$BOOT_CONF_FILE" | dos2unix)"
+    NEW_USER="$(echo "$LINE" | cut -f1 -d:)"
+    NEW_PASS="$(echo "$LINE" | cut -f2 -d:)"
+    if MSG=$(validate_user && validate_password); then
+        INTERACTIVE=False
+    else
+        echo "$MSG" | tee -a "$BOOT_CONF_FILE" >&2
+        mv "$BOOT_CONF_FILE" "$FWLOC/failed_$(basename "$BOOT_CONF_FILE")"
+        sync
+    fi
+    break
+done
+
+if [ "$INTERACTIVE" = "True" ]; then
+    VT="$(tty | sed 's|/dev/tty||')"
+    ORIG_VT="1"
+    if [ -t 0 ]; then
+        chvt "$VT"
+    fi
+    for FAILED_BOOT_CONF_FILE in "$FWLOC/failed_userconf" "$FWLOC/failed_userconf.txt"; do
+        if [ -f "$FAILED_BOOT_CONF_FILE" ]; then
+            MSG="$(tail -n+2 "$FAILED_BOOT_CONF_FILE")"
+            whiptail --msgbox "$FAILED_BOOT_CONF_FILE detected:\n$MSG" 20 60
+            break
+        fi
+    done
+    FIRST_USER="$(getent passwd 1000 | cut -d: -f1)"
+    dpkg-reconfigure -p critical keyboard-configuration
+    setupcon -k
+    while true; do
+        if [ "$(awk -F: '($3>=1000)&&($1!="nobody"){print $1}' /etc/passwd | wc -l)" -eq 1 ] && \
+                getent passwd "$FIRST_USER" >/dev/null; then
+            PREV_USER="$FIRST_USER"
+            break
+        fi
+        PREV_USER="$(whiptail --inputbox "Which user would you like to rename:" 20 60 "$FIRST_USER" 3>&1 1>&2 2>&3)"
+        if getent passwd "$PREV_USER" >/dev/null; then
+            break
+        else
+            whiptail --msgbox "'$PREV_USER' is not a valid user." 20 60
+        fi
+    done
+    while true; do
+        NEW_USER="$(whiptail --inputbox "Please enter new username:" 20 60 3>&1 1>&2 2>&3)"
+        if MSG=$(validate_user); then
+            break
+        else
+            whiptail --msgbox "$MSG" 20 60
+        fi
+    done
+    while true; do
+        NEW_PASS="$(whiptail --passwordbox "Please set a password for $NEW_USER:" 20 60 3>&1 1>&2 2>&3)"
+        if [ "$(whiptail --passwordbox "Please confirm the password:" 20 60 3>&1 1>&2 2>&3)" != "$NEW_PASS" ]; then
+            MSG="Passwords did not match"
+        elif MSG=$(validate_password); then
+            break
+        fi
+        whiptail --msgbox "$MSG" 20 60
+    done
+    /usr/lib/userconf-pi/userconf "$PREV_USER" "$NEW_USER" ""
+    echo "$NEW_USER:$NEW_PASS" | chpasswd
+    chvt "$ORIG_VT"
+elif [ -n "$NEW_USER" ] && [ -n "$NEW_PASS" ]; then
+    /usr/lib/userconf-pi/userconf "$NEW_USER" "$NEW_PASS"
+    rm "$BOOT_CONF_FILE"
+fi
+
+rm -f "$FWLOC/failed_userconf" "$FWLOC/failed_userconf.txt"
+##################### usr/lib/systemd/system/rpi-resize.service
+[Unit]
+Description=Grow and trim root filesystem on first boot
+Before=first-boot-complete.target fstrim.service
+After=systemd-remount-fs.service systemd-growfs-root.service
+Wants=first-boot-complete.target systemd-growfs-root.service fstrim.service
+ConditionFirstBoot=yes
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+ExecStartPost=/usr/bin/systemctl disable %n
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
+##################### usr/lib/systemd/system/regenerate_ssh_host_keys.service
+[Unit]
+Description=Regenerate SSH host keys
+Before=first-boot-complete.target ssh.service sshd-keygen.service
+After=systemd-remount-fs.service
+Wants=first-boot-complete.target
+ConditionPathIsReadWrite=/etc
+ConditionFileIsExecutable=/usr/bin/ssh-keygen
+ConditionFirstBoot=yes
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/rm -f /etc/ssh/ssh_host_*_key*
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=sysinit.target
+##################### usr/lib/raspberrypi-sys-mods/sshswitch
+#!/bin/sh
+
+set -e
+
+if ! FWLOC=$(/usr/lib/raspberrypi-sys-mods/get_fw_loc); then
+  echo "Could not determine firmware partition" >&2
+  exit 1
+fi
+
+FOUND=0
+for file in "$FWLOC/ssh" "$FWLOC/ssh.txt"; do
+  [ -e "$file" ] || continue
+  FOUND=1
+  rm -f "$file"
+done
+
+if [ "$FOUND" = "1" ]; then
+  systemctl enable --now --no-block ssh
+fi
+
+exit 0
+##################### usr/lib/raspberrypi-sys-mods/imager_custom
+#!/bin/sh
+
+set -e
+
+usage () {
+  if [ "$#" -eq "0" ]; then
+    usage set_hostname enable_ssh set_wlan set_keymap set_timezone
+    return 0
+  fi
+  echo "Usage: "
+  for arg in "$@"; do
+    case "$arg" in
+      set_hostname)
+        echo "  $0 set_hostname HOSTNAME"
+        ;;
+      import_ssh_id)
+        echo "  $0 import_ssh_id USERID1 [USERID2]..."
+        ;;
+      enable_ssh)
+        echo "  $0 enable_ssh [-k|--key-only]|[-p|--pass-auth] [-d|--disabled] [KEY_LINE1 [KEY_LINE2]...]"
+        ;;
+      set_wlan)
+        echo "  $0 set_wlan [-h|--hidden] [-p|--plain] SSID [PASS [COUNTRY]]"
+        ;;
+      set_wlan_country)
+        echo "  $0 set_wlan_country COUNTRY]"
+        ;;
+      set_keymap)
+        echo "  $0 set_keymap KEYMAP"
+        ;;
+      set_timezone)
+        echo "  $0 set_timezone TIMEZONE"
+        ;;
+    esac
+  done
+  }
+
+set_hostname () (
+  if [ "$#" -ne 1 ]; then
+    usage set_hostname
+    exit 1
+  fi
+  HOSTNAME="$1"
+  raspi-config nonint do_hostname "$HOSTNAME"
+  echo "$HOSTNAME" > /etc/hostname
+)
+
+FIRSTUSER=$(getent passwd 1000 | cut -d: -f1)
+FIRSTUSERHOME=$(getent passwd 1000 | cut -d: -f6)
+SSH_DIR="$FIRSTUSERHOME/.ssh"
+AUTHORISED_KEYS_FILE="$SSH_DIR/authorized_keys"
+
+add_ssh_keys () (
+  if ! [ -d "$SSH_DIR" ]; then
+    install -o "$FIRSTUSER" -g "$FIRSTUSER" -m 700 -d "$SSH_DIR"
+  fi
+  for key in "$@"; do
+    echo "$key" >> "$AUTHORISED_KEYS_FILE"
+  done
+  if [ -f "$AUTHORISED_KEYS_FILE" ]; then
+    chmod 600 "$AUTHORISED_KEYS_FILE"
+    chown "$FIRSTUSER:$FIRSTUSER" "$AUTHORISED_KEYS_FILE"
+  fi
+)
+
+enable_ssh () (
+  ENABLE=1
+  KEY_ONLY_SED_STR='s/^[#\s]*PasswordAuthentication\s\+\S\+$/PasswordAuthentication no/'
+  PASSAUTH_SED_STR='s/^[#\s]*PasswordAuthentication\s\+\S\+$/PasswordAuthentication yes/'
+  for arg in "$@"; do
+    if [ "$arg" = "-k" ] || [ "$arg" = "--key-only" ]; then
+      sed -i "$KEY_ONLY_SED_STR" /etc/ssh/sshd_config
+    elif [ "$arg" = "-p" ] || [ "$arg" = "--pass-auth" ]; then
+      sed -i "$PASSAUTH_SED_STR" /etc/ssh/sshd_config
+    elif [ "$arg" = "-d" ] || [ "$arg" = "--disabled" ]; then
+      ENABLE=0
+    else
+      add_ssh_keys "$arg"
+    fi
+  done
+  if [ "$ENABLE" = 1 ]; then
+    systemctl -q enable ssh
+  fi
+)
+
+set_wlan_country () (
+  if [ "$#" -ne 1 ]; then
+    usage set_wlan_country
+    exit 1
+  fi
+  # shellcheck disable=SC2030
+  COUNTRY="$1"
+  raspi-config nonint do_wifi_country "$COUNTRY"
+)
+
+
+set_wlan () (
+  HIDDEN="false"
+  PLAIN=0
+  for arg in "$@"; do
+    # shellcheck disable=SC2031
+    if [ "$arg" = "-h" ] || [ "$arg" = "--hidden" ]; then
+      HIDDEN="true"
+    elif [ "$arg" = "-p" ] || [ "$arg" = "--plain" ]; then
+      PLAIN=1
+    elif [ -z "${SSID+set}" ]; then
+      SSID="$arg"
+    elif [ -z "${PASS+set}" ]; then
+      PASS="$arg"
+    elif [ -z "${COUNTRY+set}" ]; then
+      COUNTRY="$arg"
+    else
+      usage set_wlan
+      exit 1
+    fi
+  done
+  if [ -z "${SSID+set}" ]; then
+    usage set_wlan
+    exit 1
+  fi
+
+  if [ -n "$COUNTRY" ]; then
+    set_wlan_country "$COUNTRY"
+  fi
+
+  CONNFILE=/etc/NetworkManager/system-connections/preconfigured.nmconnection
+  UUID=$(uuid -v4)
+  cat <<- EOF >${CONNFILE}
+	[connection]
+	id=preconfigured
+	uuid=${UUID}
+	type=wifi
+	[wifi]
+	mode=infrastructure
+	ssid=${SSID}
+	hidden=${HIDDEN}
+	[ipv4]
+	method=auto
+	[ipv6]
+	addr-gen-mode=default
+	method=auto
+	[proxy]
+	EOF
+
+  if [ ! -z "${PASS}" ]; then
+    cat <<- EOF >>${CONNFILE}
+	[wifi-security]
+	key-mgmt=wpa-psk
+	psk=${PASS}
+	EOF
+  fi
+
+  # NetworkManager will ignore nmconnection files with incorrect permissions,
+  # to prevent Wi-Fi credentials accidentally being world-readable.
+  chmod 600 ${CONNFILE}
+)
+
+import_ssh_id () (
+  SCRIPT='/var/lib/raspberrypi-sys-mods/import-ssh'
+  if [ "$#" -eq 0 ]; then
+    usage import_ssh_id
+    exit 1
+  fi
+  if ! command -v ssh-import-id > /dev/null; then
+    echo "ssh-import-id not available"
+    exit 1
+  fi
+  mkdir -p "$(dirname "$SCRIPT")"
+  # shellcheck disable=SC2094
+  cat <<- EOF > "$SCRIPT"
+	#!/bin/sh
+	COUNTER=0
+	while [ "\$COUNTER" -lt 10 ]; do
+	  COUNTER=\$((COUNTER + 1))
+	  if runuser -u \$(getent passwd 1000 | cut -d: -f1) -- ssh-import-id $@; then
+	    break
+	  fi
+	  sleep 5
+	done
+	systemctl stop import-ssh.timer
+	systemctl disable import-ssh.timer
+	rm -f "\$0"
+	rm -f /etc/systemd/system/import-ssh.timer
+	rm -f /etc/systemd/system/import-ssh.service
+	rmdir --ignore-fail-on-non-empty "$(dirname "$SCRIPT")"
+	EOF
+  chmod 700 "$SCRIPT"
+
+  cat <<- EOF > /etc/systemd/system/import-ssh.timer
+		[Unit]
+		Description=Import SSH keys using ssh-import-id
+		[Timer]
+		OnBootSec=1
+		OnUnitActiveSec=10
+		[Install]
+		WantedBy=timers.target
+	EOF
+
+  cat <<- EOF > /etc/systemd/system/import-ssh.service
+		[Unit]
+		Description=Import SSH keys using ssh-import-id
+		After=network-online.target userconfig.service
+		[Service]
+		Type=oneshot
+		ExecStart=$SCRIPT
+	EOF
+  ln -f -s /etc/systemd/system/import-ssh.timer \
+  /etc/systemd/system/timers.target.wants/import-ssh.timer
+)
+
+set_keymap () (
+  if [ "$#" -ne 1 ]; then
+    usage set_keymap
+    exit 1
+  fi
+  raspi-config nonint do_configure_keyboard "$1"
+)
+
+set_timezone () (
+  if [ "$#" -ne 1 ]; then
+    usage set_timezone
+    exit 1
+  fi
+  raspi-config nonint do_change_timezone "$1"
+)
+
+if [ "$#" -eq 0 ]; then
+  echo "No command specified"
+  usage
+  exit 1
+fi
+
+command="$1"; shift
+case "$command" in
+  set_hostname|import_ssh_id|enable_ssh|set_wlan_country|set_wlan|set_keymap|set_timezone)
+    "$command" "$@"
+    ;;
+  *)
+    echo "Unsupported command: $command"
+    usage
+    exit 1
+    ;;
+esac
+##################### etc/cloud/cloud.cfg.d/99_raspberry-pi.cfg
+# configure cloud-init with NoCloud
+
+datasource_list: [ NoCloud, None ]
+datasource:
+  NoCloud:
+    seedfrom: file:///boot/firmware
+
+# Leave SSH key emission to console disabled so that
+# users can decide whether to enable it manually.
+ssh:
+  emit_keys_to_console: false
+no_ssh_fingerprints: true
+
+# Disable SSH host key generation
+# regenerate_ssh_host_keys.service will take care 
+# of it on first boot
+ssh_deletekeys: false
+# Disable generation as it could be that the new keys
+# aren't available yet when the service runs.
+# also they are really only needed for the ssh service
+# which will only run after the keys are already present
+# so we don't schedule cloud-init after key generation
+# as that would delay first boot too much
+ssh_genkeytypes: []
+##################### etc/cloud/cloud.cfg
+# The top level settings are used as module
+# and base configuration.
+
+# If this is set, 'root' will not be able to ssh in and they
+# will get a message to login instead as the default $user
+disable_root: true
+
+# This will cause the set+update hostname module to not operate (if true)
+preserve_hostname: false
+
+# If you use datasource_list array, keep array items in a single line.
+# If you use multi line array, ds-identify script won't read array items.
+# Example datasource config
+# datasource:
+#   Ec2:
+#     metadata_urls: [ 'blah.com' ]
+#     timeout: 5 # (defaults to 50 seconds)
+#     max_wait: 10 # (defaults to 120 seconds)
+
+# The modules that run in the 'init' stage
+cloud_init_modules:
+  - seed_random
+  - bootcmd
+  - write_files
+  - disk_setup
+  - mounts
+  - set_hostname
+  - update_hostname
+  - update_etc_hosts
+  - ca_certs
+  - rsyslog
+  - users_groups
+  - ssh
+  - set_passwords
+
+# The modules that run in the 'config' stage
+cloud_config_modules:
+  - ssh_import_id
+  - keyboard
+  - locale
+  - ntp
+  - timezone
+  - raspberry_pi
+  - disable_ec2_metadata
+  - runcmd
+
+# The modules that run in the 'final' stage
+cloud_final_modules:
+  - package_update_upgrade_install
+  - write_files_deferred
+  - puppet
+  - chef
+  - ansible
+  - mcollective
+  - salt_minion
+  - reset_rmc
+  - netplan_nm_patch
+  - scripts_vendor
+  - scripts_per_once
+  - scripts_per_boot
+  - scripts_per_instance
+  - scripts_user
+  - ssh_authkey_fingerprints
+  - keys_to_console
+  - install_hotplug
+  - phone_home
+  - final_message
+  - power_state_change
+
+# System and/or distro specific settings
+# (not accessible to handlers/transforms)
+system_info:
+  # This will affect which distro class gets used
+  distro: raspberry-pi-os
+  # Default user name + that default users groups (if added/used)
+  default_user:
+    name: pi
+    lock_passwd: True
+    gecos: Raspberry Pi OS
+    groups: [adm, dialout, cdrom, audio, users, sudo, video, games, plugdev, input, gpio, spi, i2c, netdev, render, lpadmin]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+  network:
+    renderers: ['netplan', 'network-manager']
+    activators: ['netplan', 'network-manager']
+  # If set to true, cloud-init will not use fallback network config.
+  # In Photon and Raspberry Pi OS, we have default network settings,
+  # hence if network settings are not explicitly given in metadata,
+  # don't use fallback network config.
+  disable_fallback_netcfg: true
+  ntp_client: 'systemd-timesyncd'
+  ssh_svcname: ssh
+##################### servicios habilitados varios
+/mnt/root/etc/systemd/system/bluetooth.target.wants:
+bluetooth.service
+
+/mnt/root/etc/systemd/system/cloud-config.target.wants:
+cloud-init-hotplugd.socket
+
+/mnt/root/etc/systemd/system/cloud-init.target.wants:
+cloud-config.service
+cloud-final.service
+cloud-init-local.service
+cloud-init-main.service
+cloud-init-network.service
+
+/mnt/root/etc/systemd/system/graphical.target.wants:
+udisks2.service
+
+/mnt/root/etc/systemd/system/multi-user.target.wants:
+NetworkManager.service
+avahi-daemon.service
+console-setup.service
+cron.service
+e2scrub_reap.service
+remote-fs.target
+rpi-eeprom-update.service
+sshswitch.service
+userconfig.service
+wpa_supplicant.service
+
+/mnt/root/etc/systemd/system/network-online.target.wants:
+NetworkManager-wait-online.service
+
+/mnt/root/etc/systemd/system/sockets.target.wants:
+avahi-daemon.socket
+
+/mnt/root/etc/systemd/system/ssh.service.wants:
+sshd-keygen.service
+
+/mnt/root/etc/systemd/system/ssh.socket.wants:
+sshd-keygen.service
+
+/mnt/root/etc/systemd/system/sshd.service.wants:
+sshd-keygen.service
+
+/mnt/root/etc/systemd/system/sshd@.service.wants:
+sshd-keygen.service
+
+/mnt/root/etc/systemd/system/sysinit.target.wants:
+apparmor.service
+keyboard-setup.service
+regenerate_ssh_host_keys.service
+rpi-resize.service
+systemd-pstore.service
+systemd-timesyncd.service
+
+/mnt/root/etc/systemd/system/timers.target.wants:
+apt-daily-upgrade.timer
+apt-daily.timer
+dpkg-db-backup.timer
+e2scrub_all.timer
+fstrim.timer
+logrotate.timer
+man-db.timer
+##################### paquetes (dpkg sin chroot)
+avahi-daemon:arm64 0.8-16
+cloud-init 25.2-1~bpo13+1+rpt20
+console-setup 1.242~deb13u1
+console-setup-linux 1.242~deb13u1
+keyboard-configuration 1.242~deb13u1
+libavahi-common-data:arm64 0.8-16
+libavahi-common3:arm64 0.8-16
+libavahi-core7:arm64 0.8-16
+libnetplan1:arm64 1.1.2-7+rpt1
+netplan-generator:arm64 1.1.2-7+rpt1
+netplan.io:arm64 1.1.2-7+rpt1
+network-manager:arm64 1.52.1-1+rpt4
+network-manager-l10n 1.52.1-1+rpt4
+openssh-client:arm64 1:10.0p1-7+deb13u4
+openssh-server:arm64 1:10.0p1-7+deb13u4
+openssh-sftp-server:arm64 1:10.0p1-7+deb13u4
+python3-netplan:arm64 1.1.2-7+rpt1
+raspberrypi-sys-mods:arm64 1:20260914
+raspi-config 20261026+2
+raspi-config-core 20261026+2
+rfkill:arm64 2.41.5-0+deb13u1
+rpi-cloud-init-mods 1:20260119
+userconf-pi 0.19
+wpasupplicant:arm64 2:2.10-24+rpt3
+##################### sudoers.d
+total 28
+drwxr-xr-x  2 root root 4096 Dec  3 04:07 .
+drwxr-xr-x 93 root root 4096 Dec  3 04:14 ..
+-r--r-----  1 root root   36 Apr 29  2019 010_at-export
+-r--r-----  1 root root   44 Jun 19  2024 010_dpkg-threads
+-r--r-----  1 root root   31 Jul 25  2023 010_global-tty
+-r--r-----  1 root root  211 Oct  6 08:58 010_proxy
+-r--r-----  1 root root 1068 Sep 29 14:02 README
+Defaults env_keep += "NO_AT_BRIDGE"
+Defaults env_keep += "DPKG_DEB_THREADS_MAX"
+Defaults timestamp_type=global
+Defaults env_keep += "http_proxy HTTP_PROXY"
+Defaults env_keep += "https_proxy HTTPS_PROXY"
+Defaults env_keep += "ftp_proxy FTP_PROXY"
+Defaults env_keep += "RSYNC_PROXY"
+Defaults env_keep += "no_proxy NO_PROXY"
+#
+# The default /etc/sudoers file created on installation of the
+# sudo  package now includes the directive:
+# 
+# 	@includedir /etc/sudoers.d
+# 
+# This will cause sudo to read and parse any files in the /etc/sudoers.d 
+# directory that do not end in '~' or contain a '.' character, if it
+# exists. It is not an error if the directory does not exist.
+# 
+# Note also, that because sudoers contents can vary widely, no attempt is 
+# made to add this directive to existing sudoers files on upgrade.  Feel free
+##################### shadow del usuario pi (solo el campo de clave)
+pi: !...
+##################### espacio
+/dev/loop2p2    2.3G  1.9G  294M  87% /mnt/root
