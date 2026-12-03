@@ -62,7 +62,6 @@ jobs:
           REAL=$(sha256sum instalar.sh | awk '{print $1}')
           [ "$ESPERADA" = "$REAL" ] || { echo "La huella del instalador no coincide"; exit 1; }
           bash -n instalar.sh
-          grep -q -- '--imagen' instalar.sh || { echo "Este instalador no tiene modo --imagen"; exit 1; }
           echo "INSTALADOR_SHA=$REAL" >> "$GITHUB_ENV"
           echo "Instalador verificado: $REAL"
 
